@@ -55,6 +55,7 @@ JOIN_ATTEMPTS = 6
 RENDER_WAITS = (5, 10, 20, 40, 60, 60)
 RENDER_TIMEOUT_RETRIES = 2
 RENDER_THROTTLE_RETRIES = 60  # HTTP 429 from a busy renderer: wait 2-10 s and send the same render again, up to ~10 min
+RRA_GIVE_UPS = 4  # per run: render errors with no HTTP status after the waits taken as RENDER_TIMEOUT; the next one raises
 CHAIN_ROOM = 24
 OPTIONAL_ROOM = 12
 DRAFT_ID = 1
@@ -483,6 +484,7 @@ class PatientRenderer:
         self.room = 0
         self.rendered: set[str] = set()
         self.refused = 0
+        self.give_ups = 0  # RRA give-ups in this run (one prompt attempt)
 
     def render(self, source: str, options: RenderOptions, room: int = 0) -> bytes:
         return self._counted(source, options, room)
@@ -551,6 +553,9 @@ class PatientRenderer:
                     continue
                 wait = next(waits, None)
                 if wait is None:
+                    if getattr(response, "status_code", None) is None and self.give_ups < RRA_GIVE_UPS:  # RRA: no HTTP status
+                        self.give_ups += 1  # and the waits are spent: give up as on HTTP 500/502/504 (the same in generation
+                        raise _render_timeout() from error  # and replay); past RRA_GIVE_UPS in this run: raise as before
                     raise
                 time.sleep(wait)
             except (ExchangePending, WitnessError):
