@@ -1,7 +1,7 @@
 # Photo-guided Three.js models
 
-Drafts are written by one model and rewritten by the newest supported model through the competition witness.
-The module is refined against the prompt photo round by round and finally turned to the angle the photo shows.
+Drafts are written by one model and rebuilt in full by the newest supported model for several rounds, after which
+gated patch rounds refine the details against the prompt photo and the module is turned to the angle the photo shows.
 When the photo shows a low object from above, the chosen module is pitched toward the camera before it is handed back
 (renders only, no model calls; `miner404/tilt.py`).
 

@@ -640,6 +640,9 @@ class StagePlan:
     merge_rounds: int = 1
     render_cap: int = 0
     tail: tuple[Step, ...] = ()  # patch rounds after the last step, outside the planner (run_tail)
+    switch_at: int = 0  # > 0: steps [0, switch_at) run as planned, then `late` replaces the rest of the plan
+    late: tuple[Step, ...] = ()  # the steps from switch_at on (below the full limit planned with the late moves, fit_rest_low)
+    late_ask_cap: int = 0  # > 0: below the full limit, the gate asks' output cap from switch_at on
 
 
 @dataclass
@@ -741,6 +744,8 @@ class Pipeline:
         self.end_reserve = 0.0
         self.gate_notes = ""
         self.cut = False  # below the full limit: True once a round is not sent at its planned model and effort (no tail)
+        self.switched = False  # True from the plan's switch_at step on (plan.late)
+        self.ask_cap = GATE_LOW_MAX_OUTPUT  # below the full limit: a gate ask's output cap (plan.late_ask_cap after the switch)
         self.plan = StagePlan(drafts=(), steps=())
         self.salt = 0
 
@@ -908,11 +913,18 @@ class Pipeline:
             return True
 
         at = lambda steps: [k - index for k in steps if index <= k < index + len(rest)]  # step indexes -> rest positions
-        moves = ([("high", i) for i in at(LATE_STEPS)] + [("xhigh", i) for i in at(ASTRA_STEPS) if rest[i].rewrites[:1]
-                  and rest[i].rewrites[0][0] == ASTRA] + [("drop", i) for i in at(LATE_STEPS) if i]
-                 + [("xhigh", i) for i in at(MID_STEPS)] + [("high", i) for i in at(MID_STEPS)]
-                 + [("drop", i) for i in at(MID_STEPS) if i]
-                 + [("xhigh", i) for i in at(EARLY_STEPS)] + [("high", i) for i in at(EARLY_STEPS)])
+        if self.switched:  # after the plan's switch: rounds 9 on to high, then dropped (latest first); rounds 8-5 to
+            # high, then dropped (latest first); rounds 4-2 to high
+            late = tuple(range(len(base) - 1, 7, -1))
+            moves = ([("high", i) for i in at(late)] + [("drop", i) for i in at(late) if i]
+                     + [("high", i) for i in at(MID_STEPS)] + [("drop", i) for i in at(MID_STEPS) if i]
+                     + [("high", i) for i in at(EARLY_STEPS)])
+        else:
+            moves = ([("high", i) for i in at(LATE_STEPS)] + [("xhigh", i) for i in at(ASTRA_STEPS) if rest[i].rewrites[:1]
+                      and rest[i].rewrites[0][0] == ASTRA] + [("drop", i) for i in at(LATE_STEPS) if i]
+                     + [("xhigh", i) for i in at(MID_STEPS)] + [("high", i) for i in at(MID_STEPS)]
+                     + [("drop", i) for i in at(MID_STEPS) if i]
+                     + [("xhigh", i) for i in at(EARLY_STEPS)] + [("high", i) for i in at(EARLY_STEPS)])
         for kind, i in moves:
             if fits():
                 break
@@ -957,15 +969,15 @@ class Pipeline:
 
     def gate_reserve(self, views: int = 2) -> tuple[float, ...]:
         """Below the full limit: what the budget holds for the asks of one gate (their size does not depend on the
-        renders): each at its full output cap GATE_LOW_MAX_OUTPUT."""
-        return tuple(self.worst(self.ask_call(0, b"", b"", angle, GATE_LOW_MAX_OUTPUT)) for angle in GATE_ANGLES[:views])
+        renders): each at its full output cap (GATE_LOW_MAX_OUTPUT; the plan's late_ask_cap after its switch)."""
+        return tuple(self.worst(self.ask_call(0, b"", b"", angle, self.ask_cap)) for angle in GATE_ANGLES[:views])
 
     def judge_pick(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, index: int = 0,
                    views: int = 2, max_output: int = GATE_MAX_OUTPUT) -> bool:
         if len(parent.shots) < 2 or len(child.shots) < 2:
             return False
         if LOW_BUDGET:  # below the full limit a gate ask is capped lower
-            max_output = min(max_output, GATE_LOW_MAX_OUTPUT)
+            max_output = min(max_output, self.ask_cap)
         asks = ((parent.shots[0], child.shots[0], GATE_ANGLES[0], True),
                 (child.shots[1], parent.shots[1], GATE_ANGLES[1], False))[:views]
         calls = [self.ask_call(request_id + offset, first, second, angle, max_output)
@@ -1330,7 +1342,18 @@ class Pipeline:
                 survivors[0] = self.merged_pick(pool, [merged, *drafts], merged, 20 * round_index)
             self.best_so_far = survivors[0].source
             steps = list(routed)
-            survivors = self.run_steps(pool, survivors, routed, steps, 0, len(steps))
+            if plan.switch_at:  # the rounds before switch_at exactly as planned; then plan.late, for the planner too
+                at = plan.switch_at
+                survivors = self.run_steps(pool, survivors, routed, steps, 0, at)
+                routed = [*routed[:at], *plan.late]
+                steps = [*steps[:at], *plan.late]
+                self.plan = replace(plan, steps=tuple(routed), switch_at=0, late=())
+                self.switched = True
+                if LOW_BUDGET and plan.late_ask_cap:
+                    self.ask_cap = plan.late_ask_cap
+                survivors = self.run_steps(pool, survivors, routed, steps, at, len(steps))
+            else:
+                survivors = self.run_steps(pool, survivors, routed, steps, 0, len(steps))
             survivors = self.run_tail(pool, survivors)  # the plan's tail rounds, before the final select
             winner = self.select(pool, survivors, set(), 1, FINAL_SELECT_ID)[0]
             winner = self.unstretched(pool, winner)  # no non-uniform scale on the whole object in what is shipped

@@ -44,3 +44,13 @@ ACTIVE_PLAN = _replace(ACTIVE_PLAN, steps=tuple(_replace(step, nudge=step.nudge 
 # rewrite and gate ask fit the budget at their worst case with the end reserve and two calls kept (pipeline.run_tail); the
 # planner does not see them, so rounds 1-17 are planned and run as before
 ACTIVE_PLAN = _replace(ACTIVE_PLAN, tail=(ACTIVE_PLAN.steps[-1],) * 2)
+
+
+# From round 6 on: rounds 6-8 whole rewrites (gpt-6.2-sol xhigh, fallback high), then up to 11 patch rounds (gpt-6.1-sol
+# high, 2-view gate) while the budget and the call cap allow; no tail rounds. Below the full limit the gate asks from round
+# 6 on are capped at 2,000 output tokens. Rounds 1-5 run with the plan above, planned as before.
+_NUDGE = ' Before anything else, compare the reference photo with the current model for small visible details that the model leaves out or simplifies, and add or sharpen the most visible of them, keeping the overall shape, proportions, pose and colours as they are.'
+ACTIVE_PLAN = _replace(ACTIVE_PLAN, tail=(), switch_at=5, late_ask_cap=2000, late=(
+    *(Step(rewrites=(('gpt-6.2-sol', 'xhigh'),), fallback=('gpt-6.2-sol', 'high'), info=('gate',), nudge=_NUDGE) for _ in range(3)),
+    *(Step(rewrites=(('gpt-6.1-sol', 'high'),), fallback=None, patch=True, info=('gate',), nudge=_NUDGE) for _ in range(11)),
+))
