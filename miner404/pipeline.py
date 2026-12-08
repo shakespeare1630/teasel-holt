@@ -55,7 +55,7 @@ JOIN_ATTEMPTS = 6
 RENDER_WAITS = (5, 10, 20, 40, 60, 60)
 RENDER_TIMEOUT_RETRIES = 2
 RENDER_THROTTLE_RETRIES = 60  # HTTP 429 from a busy renderer: wait 2-10 s and send the same render again, up to ~10 min
-RRA_GIVE_UPS = 4  # per run: render errors with no HTTP status after the waits taken as RENDER_TIMEOUT; the next one raises
+RRA_GIVE_UPS = 4  # per run: renders given up as RENDER_TIMEOUT (HTTP 500/502/504, or no status after the waits); the 5th raises
 CHAIN_ROOM = 24
 OPTIONAL_ROOM = 12
 DRAFT_ID = 1
@@ -484,7 +484,7 @@ class PatientRenderer:
         self.room = 0
         self.rendered: set[str] = set()
         self.refused = 0
-        self.give_ups = 0  # RRA give-ups in this run (one prompt attempt)
+        self.give_ups = 0  # renders given up in this run (one prompt attempt), of either kind
 
     def render(self, source: str, options: RenderOptions, room: int = 0) -> bytes:
         return self._counted(source, options, room)
@@ -522,6 +522,16 @@ class PatientRenderer:
                  for theta, phi in zip(options.thetas, options.phis, strict=True)]
         return grid_of(tiles, options)
 
+    def _give_up(self, error: Exception) -> RenderRejected:
+        """The RENDER_TIMEOUT rejection for a render the Pods do not save (HTTP 500/502/504, or no status after the waits),
+        at most RRA_GIVE_UPS times per run; past that, RenderUnavailable is raised and the runner retries the prompt."""
+        if self.give_ups >= RRA_GIVE_UPS:
+            if isinstance(error, RenderUnavailable):
+                raise error
+            raise RenderUnavailable(f"Renderer request failed: {error}") from error
+        self.give_ups += 1
+        return _render_timeout()
+
     def _patient(self, source: str, options: RenderOptions) -> bytes:
         waits = iter(RENDER_WAITS)
         timeouts = 0
@@ -539,7 +549,7 @@ class PatientRenderer:
                 if getattr(response, "status_code", None) in self.gateway_codes:
                     timeouts += 1
                     if timeouts > RENDER_TIMEOUT_RETRIES:
-                        raise _render_timeout() from error
+                        raise self._give_up(error) from error
                 if getattr(response, "status_code", None) == 503:
                     time.sleep(busy)
                     busy = min(busy * 2, 10)
@@ -553,9 +563,8 @@ class PatientRenderer:
                     continue
                 wait = next(waits, None)
                 if wait is None:
-                    if getattr(response, "status_code", None) is None and self.give_ups < RRA_GIVE_UPS:  # RRA: no HTTP status
-                        self.give_ups += 1  # and the waits are spent: give up as on HTTP 500/502/504 (the same in generation
-                        raise _render_timeout() from error  # and replay); past RRA_GIVE_UPS in this run: raise as before
+                    if getattr(response, "status_code", None) is None:  # RRA: no HTTP status and the waits are spent
+                        raise self._give_up(error) from error
                     raise
                 time.sleep(wait)
             except (ExchangePending, WitnessError):
@@ -573,7 +582,7 @@ class PatientRenderer:
                     raise
                 timeouts += 1
                 if timeouts > RENDER_TIMEOUT_RETRIES:
-                    raise _render_timeout() from error
+                    raise self._give_up(error) from error
                 time.sleep(next(waits, 60))
 
 
